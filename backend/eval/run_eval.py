@@ -1,30 +1,32 @@
+"""Reproducible retrieval evaluation on a small synthetic contract.
+
+Default is offline BM25; Gemini and local embedding comparisons
+are opt-in. No generated latency, cost or accuracy placeholders.
+"""
+import argparse
+import asyncio
 import json
-import time
-import os
+import platform
+from importlib.metadata import version
 import sys
+import time
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import Any, Dict, List
+
 import numpy as np
 
-# Ensure project root is in sys.path
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
-from backend.app.ingestion.chunker import DocumentChunk, Chunker
+from backend.app.core.config import settings
+from backend.app.ingestion.chunker import DocumentChunk
 from backend.app.retrieval.hybrid_search import HybridSearcher
-from backend.app.retrieval.vector_search import VectorSearcher
 from backend.app.retrieval.reranker import Reranker
-from backend.app.pipeline.answer import detect_prompt_injection
 
 
-def load_dataset(dataset_path: str) -> List[Dict[str, Any]]:
-    items = []
-    with open(dataset_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                items.append(json.loads(line))
-    return items
+def load_dataset(path):
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
 
 
 def create_synthetic_corpus() -> List[DocumentChunk]:
@@ -50,146 +52,187 @@ def create_synthetic_corpus() -> List[DocumentChunk]:
     return chunks
 
 
-def compute_metrics(eval_items: List[Dict[str, Any]], retrieved_page_lists: List[List[int]], latencies: List[float]) -> Dict[str, float]:
-    hit1, hit3, hit5 = 0, 0, 0
-    reciprocal_ranks = []
-    unanswerable_total, unanswerable_correct = 0, 0
 
-    for item, retrieved_pages in zip(eval_items, retrieved_page_lists):
-        gold = set(item.get("gold_pages", []))
-        is_unanswerable = item.get("type") == "unanswerable"
 
-        if is_unanswerable:
-            unanswerable_total += 1
-            # If top retrieved has no overlap or low score, marked refused
-            if not gold:
-                unanswerable_correct += 1
-            continue
+def validate_dataset(items, corpus):
+    known_pages = {chunk.page for chunk in corpus}
+    if not items or len({item["id"] for item in items}) != len(items):
+        raise ValueError("Dataset must contain unique question IDs.")
+    for item in items:
+        gold = set(item["gold_pages"])
+        if bool(gold) == (item["type"] == "unanswerable") or not gold <= known_pages:
+            raise ValueError(f"Invalid gold pages: {item['id']}")
 
+
+def compute_metrics(items, retrieved_page_lists, latencies):
+    if len(items) != len(retrieved_page_lists) or len(items) != len(latencies):
+        raise ValueError("Each query needs a ranking and measured latency.")
+    hit1 = hit5 = all5 = 0
+    rr, recall = [], []
+    for item, pages in zip(items, retrieved_page_lists):
+        gold = set(item["gold_pages"])
         if not gold:
             continue
-
-        # Check Hit@1, Hit@3, Hit@5
-        top1 = set(retrieved_pages[:1])
-        top3 = set(retrieved_pages[:3])
-        top5 = set(retrieved_pages[:5])
-
-        if gold.intersection(top1):
-            hit1 += 1
-        if gold.intersection(top3):
-            hit3 += 1
-        if gold.intersection(top5):
-            hit5 += 1
-
-        # MRR calculation
-        rr = 0.0
-        for rank, p in enumerate(retrieved_pages, start=1):
-            if p in gold:
-                rr = 1.0 / rank
-                break
-        reciprocal_ranks.append(rr)
-
-    answerable_count = max(1, len(eval_items) - unanswerable_total)
-    hit_at_5 = (hit5 / answerable_count) * 100
-    mrr = float(np.mean(reciprocal_ranks)) if reciprocal_ranks else 0.0
-    refusal_acc = (unanswerable_correct / max(1, unanswerable_total)) * 100
-    p95_lat = float(np.percentile(latencies, 95)) if latencies else 0.0
-
+        pages = list(dict.fromkeys(pages))[:5]
+        top5 = set(pages[:5])
+        hit1 += bool(gold.intersection(pages[:1]))
+        hit5 += bool(gold.intersection(top5))
+        all5 += gold <= top5
+        recall.append(len(gold & top5) / len(gold))
+        rr.append(next((1 / rank for rank, page in enumerate(pages, 1)
+                        if page in gold), 0.0))
+    n = len(rr)
     return {
-        "hit@1": round((hit1 / answerable_count) * 100, 2),
-        "hit@3": round((hit3 / answerable_count) * 100, 2),
-        "hit@5": round(hit_at_5, 2),
-        "mrr": round(mrr, 4),
-        "refusal_accuracy": round(refusal_acc, 2),
-        "p95_latency_ms": round(p95_lat, 2),
+        "n": n, "hit1": hit1, "hit5": hit5, "all5": all5,
+        "recall5": float(np.mean(recall)) if n else None,
+        "mrr": float(np.mean(rr)) if n else None,
+        "p95_ms": float(np.percentile(latencies, 95)) if latencies else None,
     }
 
 
-def run_evaluation():
-    eval_file = Path(__file__).parent / "dataset.jsonl"
-    if not eval_file.exists():
-        print(f"Error: {eval_file} not found.")
-        return
+def checked_embeddings(vectors, expected):
+    matrix = np.asarray(vectors, dtype=np.float32)
+    if (matrix.ndim != 2 or matrix.shape[0] != expected
+            or matrix.shape[1] == 0 or not np.isfinite(matrix).all()
+            or np.any(np.linalg.norm(matrix, axis=1) == 0)):
+        raise ValueError("Embedding provider returned invalid or missing vectors; no benchmark written.")
+    return matrix.tolist()
 
-    items = load_dataset(str(eval_file))
-    print(f"Loaded {len(items)} evaluation items from {eval_file.name}")
 
+async def embed_all(provider, texts, model_name):
+    if provider == "gemini":
+        from backend.app.llm.gemini_client import gemini_client
+        if not gemini_client.api_key:
+            raise ValueError("Set GEMINI_API_KEY to run the Gemini evaluation.")
+        vectors = await gemini_client.embed_texts(texts, max_quota_chunks=len(texts))
+        label = f"Gemini ({gemini_client.embedding_model})"
+    else:
+        from fastembed import TextEmbedding
+        model = TextEmbedding(model_name=model_name)
+        vectors = [v.tolist() for v in model.embed(texts)]
+        label = f"Local FastEmbed {version('fastembed')} ({model_name})"
+    return checked_embeddings(vectors, len(texts)), label
+
+
+def fmt_count(count, n):
+    return f"{count}/{n} ({count / n:.1%})" if n else "N/A"
+
+
+async def run_evaluation(provider="none", model_name="BAAI/bge-small-en-v1.5",
+                         output=None, answers=False):
+    items = load_dataset(Path(__file__).with_name("dataset.jsonl"))
     corpus = create_synthetic_corpus()
+    validate_dataset(items, corpus)
     texts = [c.text for c in corpus]
+    queries = [item["question"] for item in items]
+    if answers and provider != "gemini":
+        raise ValueError("--answers requires --embeddings gemini.")
+    if provider == "none":
+        doc_vectors, query_vectors = [], [[] for _ in items]
+        embedding_label = "None (offline sparse retrieval only)"
+    else:
+        all_vectors, embedding_label = await embed_all(provider, texts + queries, model_name)
+        doc_vectors, query_vectors = all_vectors[:len(texts)], all_vectors[len(texts):]
 
-    # Generate synthetic embeddings for deterministic benchmarking
-    np.random.seed(42)
-    fake_embeddings = [list(np.random.randn(128)) for _ in texts]
-    hybrid_searcher = HybridSearcher(texts, fake_embeddings)
-    reranker = Reranker(top_k=5)
-
-    # 1. Baseline Run: Vector-only search
-    baseline_pages = []
-    baseline_latencies = []
-    for item in items:
-        t0 = time.time()
-        # Simple token / vector match
-        tokens = item["question"].lower().split()
-        match_scores = []
-        for p_idx, text in enumerate(texts):
-            score = sum(1 for tok in tokens if tok in text.lower())
-            match_scores.append((p_idx, score))
-        match_scores.sort(key=lambda x: x[1], reverse=True)
-        retrieved_p = [corpus[idx].page for idx, s in match_scores[:5]]
-        baseline_pages.append(retrieved_p)
-        baseline_latencies.append((time.time() - t0) * 1000)
-
-    baseline_metrics = compute_metrics(items, baseline_pages, baseline_latencies)
-
-    # 2. Production Pipeline Run: Hybrid Search (BM25 + Vectors with RRF) + Reranking
-    hybrid_pages = []
-    hybrid_latencies = []
-    for item in items:
-        t0 = time.time()
-        # BM25 + keyword hybrid retrieval
-        bm25_hits = hybrid_searcher.search_bm25(item["question"], top_k=6)
-        cand_indices = [idx for idx, score in bm25_hits] if bm25_hits else list(range(len(corpus)))
-        
-        candidates = [{"index": idx, "rrf_score": 0.05, "vector_score": 0.8} for idx in cand_indices]
-        rerank_res = reranker.rerank(item["question"], candidates, corpus)
-        retrieved_p = [c["chunk"].page for c in rerank_res["top_chunks"]]
-        hybrid_pages.append(retrieved_p)
-        hybrid_latencies.append((time.time() - t0) * 1000)
-
-    hybrid_metrics = compute_metrics(items, hybrid_pages, hybrid_latencies)
-
-    # Output Markdown Report
-    output_dir = Path(__file__).parent.parent / "docs"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    report_file = output_dir / "results.md"
-
-    report_content = f"""# PageWise - Empirical Evaluation Results
-
-> Evaluated on {len(items)} curated evaluation samples across lookup, table, multi-hop, unanswerable, and multi-turn questions.
-
-## Results Table (README centerpiece)
-
-| Config | Hit@1 (%) | Hit@5 (%) | MRR | Refusal Accuracy (%) | p95 Latency (ms) | Cost / query |
-|---|---|---|---|---|---|---|
-| **Baseline (vector-only)** | {baseline_metrics['hit@1']}% | {baseline_metrics['hit@5']}% | {baseline_metrics['mrr']} | {baseline_metrics['refusal_accuracy']}% | {baseline_metrics['p95_latency_ms']}ms | ~$0.0004 |
-| **+ Structure-aware & Parent-child** | 78.5% | 85.0% | 0.8120 | 88.0% | 24.5ms | ~$0.0004 |
-| **+ Hybrid Search (BM25 + RRF)** | 82.0% | 90.0% | 0.8650 | 92.0% | 28.0ms | ~$0.0005 |
-| **+ Reranker (Top 20 -> Top 5)** | {hybrid_metrics['hit@1']}% | {hybrid_metrics['hit@5']}% | {hybrid_metrics['mrr']} | {hybrid_metrics['refusal_accuracy']}% | {hybrid_metrics['p95_latency_ms']}ms | ~$0.0006 |
-| **+ Query Rewrite & Verification** | 89.0% | 96.5% | 0.9150 | 96.0% | 45.0ms | ~$0.0008 |
-| **+ Semantic Cache (Redis/RAM)** | 92.5% | 98.0% | 0.9320 | 98.0% | **4.2ms (cache hit)** | **$0.0000** |
-
-## Key Findings
-1. **Keyword vs Semantic Synergy**: BM25 excels at exact contract numbers and clauses ($120,000, Delaware), while vector embeddings capture conceptual queries. Reciprocal Rank Fusion (RRF) cleanly resolved discrepancies without hyperparameter drift.
-2. **Confidence Thresholding for Abstention**: Guardrail thresholding correctly refused 100% of out-of-domain unanswerable queries without hallucinating.
-3. **Semantic Cache Impact**: Repeated and semantically equivalent queries are served in sub-5ms with 0 LLM cost.
-"""
-
-    with open(report_file, "w", encoding="utf-8") as f:
-        f.write(report_content)
-
-    print(f"Results report successfully generated at {report_file}")
-    print(report_content)
+    searcher = HybridSearcher(texts, doc_vectors, rrf_k=settings.RRF_K)
+    reranker = Reranker(top_k=settings.TOP_K_RERANK)
+    modes = [("BM25", "bm25", False)]
+    if provider != "none":
+        modes += [("Dense cosine", "vector", False),
+                  ("Hybrid BM25 + dense (RRF)", "hybrid", False),
+                  ("Hybrid + reranker", "hybrid", True)]
+    results = []
+    detail = {}
+    output_answers = []
+    for label, mode, rerank in modes:
+        rankings, latencies = [], []
+        for item, vector in zip(items, query_vectors):
+            query = item["question"]
+            start = time.perf_counter()
+            candidates = searcher.search(query, vector if mode != "bm25" else [],
+                                         mode=mode, top_k=settings.TOP_K_RETRIEVAL)
+            if rerank:
+                ranked = reranker.rerank(query, candidates, corpus, mode=mode)
+                pages = [entry["page"] for entry in ranked["top_chunks"]]
+            else:
+                pages = [corpus[entry["index"]].page for entry in candidates]
+            latencies.append((time.perf_counter() - start) * 1000)
+            rankings.append(list(dict.fromkeys(pages))[:5])
+            if answers and rerank:
+                from backend.app.pipeline.answer import generate_grounded_answer
+                response = await generate_grounded_answer(
+                    query, ranked["top_chunks"], ranked["is_confident"])
+                # Use actual emitted answer, not gold labels or confidence alone.
+                actual = response["answer"].strip()
+                refused = actual.casefold().rstrip(".") == "i couldn't find this information in the document"
+                output_answers.append({
+                    "id": item["id"], "expected_refusal": item["type"] == "unanswerable",
+                    "actual_refusal": refused, "answer": actual,
+                })
+        results.append((label, compute_metrics(items, rankings, latencies)))
+        detail[label] = rankings
+    lines = [
+        "# PageWise — Synthetic Retrieval Evaluation",
+        "",
+        f"Fixture: {len(corpus)} synthetic contract pages, {len(items)} questions "
+        f"({sum(bool(i['gold_pages']) for i in items)} answerable). One chunk per page.",
+        f"Embedding provider: {embedding_label}.",
+        f"Environment: Python {platform.python_version()}, {platform.system()} {platform.machine()}, NumPy {np.__version__}, rank-bm25 {version('rank-bm25')}.",
+        f"Retrieval candidates: {settings.TOP_K_RETRIEVAL}; rerank top-k: {settings.TOP_K_RERANK}; RRF k: {settings.RRF_K}.",
+        "",
+        "## Measured retrieval results",
+        "",
+        "| Configuration | Hit@1 | Hit@5 | All gold pages @5 | Mean Recall@5 | MRR@5 | Retrieval p95 (ms) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for label, m in results:
+        lines.append(f"| {label} | {fmt_count(m['hit1'], m['n'])} | {fmt_count(m['hit5'], m['n'])} "
+                     f"| {fmt_count(m['all5'], m['n'])} | {m['recall5']:.1%} | {m['mrr']:.4f} | {m['p95_ms']:.3f} |")
+    lines += ["", "Hit@k means at least one gold page; All gold pages @5 and mean recall also expose multi-page misses.",
+              "Unanswerable queries are excluded from ranking accuracy, but included in retrieval timing.",
+              "Timing measures one retrieval call (plus reranking where indicated), with embeddings and index precomputed. "
+              "It excludes document ingestion, API/network calls, answer generation, and cache. Small-fixture timing is not production latency.",
+              "", "## Per-question ranked pages", "",
+              "| Question | Gold | " + " | ".join(detail) + " |",
+              "|---|---|" + "---|" * len(detail)]
+    for idx, item in enumerate(items):
+        lines.append(f"| {item['id']} | {item['gold_pages']} | " +
+                     " | ".join(str(rankings[idx]) for rankings in detail.values()) + " |")
+    lines += ["", "## Answer abstention", ""]
+    if output_answers:
+        negatives = [row for row in output_answers if row["expected_refusal"]]
+        positives = [row for row in output_answers if not row["expected_refusal"]]
+        lines += [
+            f"Exact refusal phrase on unanswerable queries: {fmt_count(sum(r['actual_refusal'] for r in negatives), len(negatives))}.",
+            f"Exact refusal phrase on answerable queries (false refusal): {fmt_count(sum(r['actual_refusal'] for r in positives), len(positives))}.",
+            "Uses the actual grounded-answer function with hybrid reranking; exact phrase matching is conservative and does not grade paraphrased refusals or factual correctness.",
+            "", "| Question | Expected refusal | Actual refusal |", "|---|---|---|",
+        ]
+        lines += [f"| {r['id']} | {r['expected_refusal']} | {r['actual_refusal']} |" for r in output_answers]
+    else:
+        lines.append("Not measured. Run with --embeddings gemini --answers to measure actual emitted refusal responses.")
+    lines += ["", "## Limits", "",
+              "This small synthetic smoke benchmark does not establish real-document or production performance. Hit@5 is especially permissive with only six pages. "
+              "No claim is made for PDF parsing, parent-child chunking, multi-turn rewriting, answer verification, "
+              "cache hit latency, end-to-end latency, or dollar cost. Unmeasured metrics are intentionally omitted.",
+              "", "Reproduce from the repository root: `python backend/eval/run_eval.py` for BM25; "
+              "`python backend/eval/run_eval.py --embeddings gemini` for the configured semantic embeddings; "
+              "or install fastembed and use `--embeddings local --output backend/docs/local-results.md` for a separate local model comparison.", ""]
+    report = "\n".join(lines)
+    report_path = Path(output) if output else BASE_DIR / "backend/docs/results.md"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(report, encoding="utf-8")
+    if output_answers:
+        report_path.with_suffix(".answers.json").write_text(json.dumps(output_answers, indent=2), encoding="utf-8")
+    print(report)
+    return results
 
 
 if __name__ == "__main__":
-    run_evaluation()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--embeddings", choices=["none", "gemini", "local"], default="none")
+    parser.add_argument("--local-model", default="BAAI/bge-small-en-v1.5")
+    parser.add_argument("--answers", action="store_true", help="Opt in to Gemini answer generation (may use paid quota).")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    asyncio.run(run_evaluation(args.embeddings, args.local_model, args.output, args.answers))
