@@ -55,8 +55,21 @@ The application will launch at [http://localhost:3001](http://localhost:3001).
 python -m pytest backend/tests
 ```
 
-### Run Empirical RAG Evaluation Harness
+### Run Synthetic Retrieval Evaluation
 ```bash
 python backend/eval/run_eval.py
 ```
-Outputs a full markdown report to `backend/docs/results.md`.
+The default run is an offline BM25 smoke benchmark on a six-page synthetic contract. All reported metrics are computed from the rankings; no API calls are required.
+
+Optional: compare real dense embeddings, hybrid RRF and reranking on the same fixture:
+
+```bash
+# Uses the configured Gemini model and GEMINI_API_KEY (API quota may apply)
+python backend/eval/run_eval.py --embeddings gemini --output backend/docs/gemini-results.md
+
+# Alternatively, install a local embedding model (first run downloads weights)
+pip install fastembed
+python backend/eval/run_eval.py --embeddings local --output backend/docs/local-results.md
+```
+
+Add `--answers` to the Gemini run to measure actual emitted refusal responses (uses generation quota). The default report is [`backend/docs/results.md`](backend/docs/results.md); the measured local dense/hybrid comparison is in [`backend/docs/local-results.md`](backend/docs/local-results.md). Results are synthetic retrieval measurements, not production accuracy, full latency, cache performance or cost estimates.
